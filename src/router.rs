@@ -108,17 +108,29 @@ impl MethodTree {
     }
 
     fn at(&self, raw_path: &str) -> Option<(&RouteEntry, RouteParams)> {
-        let lookup = normalize_lookup_path(raw_path);
-        let (entry, raw_params) = self.tree.at(lookup.as_bytes())?;
-        let mut params = Vec::with_capacity(raw_params.len());
-        for (k, v) in raw_params {
-            let key = std::str::from_utf8(k).unwrap_or("");
-            let key = if key == UNNAMED_WILDCARD { "*" } else { key };
-            let val = percent_decode_str(std::str::from_utf8(v).unwrap_or(""))
-                .decode_utf8_lossy()
-                .into_owned();
-            params.push((key.to_owned(), val));
-        }
+        let lookup = decode_preserving_slashes_and_pct(if raw_path.is_empty() {
+            "/"
+        } else {
+            raw_path
+        });
+
+        let (entry, raw_params) = self.tree.at(lookup.as_bytes()).or_else(|| {
+            (lookup.len() > 1 && lookup.ends_with('/'))
+                .then(|| self.tree.at(lookup.trim_end_matches('/').as_bytes()))
+                .flatten()
+        })?;
+
+        let params = raw_params
+            .into_iter()
+            .map(|(k, v)| {
+                let key = std::str::from_utf8(k).unwrap_or("");
+                let key = if key == UNNAMED_WILDCARD { "*" } else { key };
+                let val = percent_decode_str(std::str::from_utf8(v).unwrap_or(""))
+                    .decode_utf8_lossy()
+                    .into_owned();
+                (key.to_owned(), val)
+            })
+            .collect();
         Some((entry, params))
     }
 }
@@ -137,53 +149,63 @@ fn normalize_route_pattern(pattern: &str) -> Result<String, String> {
     let mut out = String::with_capacity(pattern.len() + 2);
     for (idx, &seg) in segs.iter().enumerate() {
         out.push('/');
-        if let Some(wild) = seg.strip_prefix('*') {
+        if let Some(star_pos) = seg.find('*') {
             if idx + 1 != segs.len() {
                 return Err(format!(
-                    "wildcard `*{wild}` must be the final segment in `{pattern}`"
+                    "wildcard `{seg}` must be the final segment in `{pattern}`"
                 ));
             }
+            let (prefix, rest) = seg.split_at(star_pos);
+            let wild = &rest[1..];
+            out.push_str(&decode_preserving_slashes_and_pct(prefix));
             out.push('*');
             out.push_str(if wild.is_empty() { UNNAMED_WILDCARD } else { wild });
-        } else if let Some(brace) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            if brace.is_empty() {
-                return Err(format!("empty route parameter in `{pattern}`"));
-            }
-            out.push(':');
-            out.push_str(brace);
-        } else if seg.starts_with(':') {
-            if seg.len() == 1 {
-                return Err(format!("empty route parameter in `{pattern}`"));
-            }
-            out.push_str(seg);
         } else {
-            out.push_str(&decode_preserving_slashes_and_pct(seg));
+            let converted = replace_brace_params(seg, pattern)?;
+            if converted == ":" || converted.ends_with(':') {
+                return Err(format!("empty route parameter in `{pattern}`"));
+            }
+            out.push_str(&decode_preserving_slashes_and_pct(&converted));
         }
     }
     Ok(out)
 }
 
-fn normalize_lookup_path(raw_path: &str) -> String {
-    let trimmed = raw_path.trim_matches('/');
-    if trimmed.is_empty() {
-        return String::from("/");
+fn replace_brace_params(seg: &str, full: &str) -> Result<String, String> {
+    if !seg.contains('{') && !seg.contains('}') {
+        return Ok(seg.to_owned());
     }
-    let mut out = String::with_capacity(raw_path.len() + 1);
-    for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
-        out.push('/');
-        out.push_str(&decode_preserving_slashes_and_pct(seg));
+    let mut out = String::with_capacity(seg.len());
+    let mut rest = seg;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(format!("unclosed `{{` in `{full}`"));
+        };
+        let name = &after_open[..close];
+        if name.is_empty() {
+            return Err(format!("empty route parameter in `{full}`"));
+        }
+        out.push(':');
+        out.push_str(name);
+        rest = &after_open[close + 1..];
     }
-    out
+    if rest.contains('}') {
+        return Err(format!("unmatched `}}` in `{full}`"));
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
-/// Decode percent-escapes in a path segment EXCEPT `%2F`/`%2f` (`/`) and `%25` (`%`),
+/// Decode percent-escapes in a path EXCEPT `%2F`/`%2f` (`/`) and `%25` (`%`),
 /// so encoded static bytes (e.g. `/%73ync` -> `/sync`) match `monoio-route` static nodes
 /// while `%2F` stays inside a single `:param` segment and `%252F` is never double-decoded.
-fn decode_preserving_slashes_and_pct(seg: &str) -> String {
-    if !seg.contains('%') {
-        return seg.to_owned();
+fn decode_preserving_slashes_and_pct(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
     }
-    let bytes = seg.as_bytes();
+    let bytes = s.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -320,8 +342,10 @@ impl Router {
             return (params, entry.middlewares.clone(), entry.handler.clone());
         }
 
+        let asset_path = self.resolve_asset_path(path);
+
         if matches!(req.method, Method::Get | Method::Head)
-            && let Some(asset_path) = self.resolve_asset_path(path)
+            && let Some(asset_path) = asset_path
         {
             let handler: Rc<dyn Handler> =
                 Rc::new(async move |r: Request| serve_static_file(&asset_path, &r).await);
@@ -334,7 +358,7 @@ impl Router {
             .filter_map(|(m, t)| t.at(path).map(|_| m.as_str()))
             .collect();
 
-        if allowed.is_empty() && self.resolve_asset_path(path).is_some() {
+        if allowed.is_empty() && asset_path.is_some() {
             allowed.extend(["GET", "HEAD"]);
         }
 
@@ -356,12 +380,21 @@ impl Router {
     }
 
     fn resolve_asset_path(&self, req_path: &str) -> Option<PathBuf> {
+        if self.asset_mounts.is_empty() {
+            return None;
+        }
+        let decoded = percent_decode_str(req_path).decode_utf8().ok()?;
+        if decoded.contains('\0') || decoded.contains('\\') {
+            return None;
+        }
+        let decoded = decoded.as_ref();
+
         for mount in &self.asset_mounts {
-            let rel_raw = if mount.prefix.is_empty() {
-                req_path
-            } else if req_path == mount.prefix {
+            let rel = if mount.prefix.is_empty() {
+                decoded
+            } else if decoded == mount.prefix {
                 "/"
-            } else if let Some(rest) = req_path.strip_prefix(&mount.prefix)
+            } else if let Some(rest) = decoded.strip_prefix(&mount.prefix)
                 && rest.starts_with('/')
             {
                 rest
@@ -369,7 +402,7 @@ impl Router {
                 continue;
             };
 
-            let Some(clean_rel) = sanitize_relative_path(rel_raw) else {
+            let Some(clean_rel) = sanitize_relative_path(rel) else {
                 continue;
             };
             let Ok(canonical_root) = std::fs::canonicalize(&mount.dir) else {
@@ -389,7 +422,8 @@ impl Router {
                     return Some(canonical_target);
                 }
                 if meta.is_dir()
-                    && let Ok(canon_index) = std::fs::canonicalize(canonical_target.join("index.html"))
+                    && let Ok(canon_index) =
+                        std::fs::canonicalize(canonical_target.join("index.html"))
                     && canon_index.starts_with(&canonical_root)
                     && std::fs::metadata(&canon_index).is_ok_and(|m| m.is_file())
                 {
@@ -414,11 +448,7 @@ fn finalize_head(mut res: Response, is_head: bool) -> Response {
     res
 }
 
-fn sanitize_relative_path(raw: &str) -> Option<PathBuf> {
-    let decoded = percent_decode_str(raw).decode_utf8().ok()?;
-    if decoded.contains('\0') || decoded.contains('\\') {
-        return None;
-    }
+fn sanitize_relative_path(decoded: &str) -> Option<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in Path::new(decoded.trim_start_matches('/')).components() {
         match comp {

@@ -5,7 +5,7 @@ use std::time::UNIX_EPOCH;
 
 use http::header::{
     CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, LOCATION, SERVER,
-    SET_COOKIE, TRANSFER_ENCODING, UPGRADE,
+    SET_COOKIE, TE, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, StatusCode};
 use serde::Serialize;
@@ -85,12 +85,10 @@ impl Response {
         Self::status(204)
     }
 
-    /// 302 Found redirect.
     pub fn redirect(location: impl AsRef<str>) -> Self {
         Self::status(302).header(LOCATION.as_str(), location.as_ref())
     }
 
-    /// Vial-compatible alias for [`Response::redirect`].
     pub fn redirect_to(location: impl AsRef<str>) -> Self {
         Self::redirect(location)
     }
@@ -202,6 +200,7 @@ impl Response {
         // RFC 9114 §4.2: strip forbidden connection-specific HTTP/1.x headers.
         for forbidden in [
             CONNECTION,
+            TE,
             TRANSFER_ENCODING,
             UPGRADE,
             HeaderName::from_static("keep-alive"),

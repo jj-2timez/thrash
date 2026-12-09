@@ -1,13 +1,11 @@
 //! `thrash` — a Vial- and Hotaru-inspired HTTP/3 micro-web framework on `monoio` + `quiche`.
 
-pub mod client;
 mod macros;
 pub mod request;
 pub mod response;
 pub mod router;
 pub mod server;
 
-pub use client::{ClientError, ClientResponse, H3Client, H3Session, HttpClient};
 pub use http;
 pub use monoio;
 pub use quiche;

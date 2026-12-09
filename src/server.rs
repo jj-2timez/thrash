@@ -14,6 +14,7 @@ use atomic_waker::AtomicWaker;
 use boring::asn1::Asn1Time;
 use boring::bn::{BigNum, MsbOption};
 use boring::ec::{EcGroup, EcKey};
+use boring::error::ErrorStack;
 use boring::hash::MessageDigest;
 use boring::nid::Nid;
 use boring::pkey::PKey;
@@ -31,40 +32,15 @@ use crate::request::{Method, Request};
 use crate::response::Response;
 use crate::router::{Handler, Middleware, Router};
 
-pub(crate) const MAX_DATAGRAM_SIZE: usize = 1350;
-pub(crate) const CONN_ID_LEN: usize = quiche::MAX_CONN_ID_LEN;
+const MAX_DATAGRAM_SIZE: usize = 1350;
+const CONN_ID_LEN: usize = quiche::MAX_CONN_ID_LEN;
 const UDP_RECV_BUF_SIZE: usize = 65_535;
 const DEFAULT_MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
+const MAX_ACTIVE_CONNS: usize = 4096;
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:4433";
 
-/// Configure standard HTTP/3 QUIC transport parameters for both server and client.
-pub(crate) fn apply_h3_transport_params(cfg: &mut quiche::Config) -> Result<(), quiche::Error> {
-    cfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)?;
-    cfg.set_max_idle_timeout(30_000);
-    cfg.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
-    cfg.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
-    cfg.set_initial_max_data(16 * 1024 * 1024);
-    cfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
-    cfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
-    cfg.set_initial_max_stream_data_uni(2 * 1024 * 1024);
-    cfg.set_initial_max_streams_bidi(128);
-    cfg.set_initial_max_streams_uni(128);
-    cfg.set_disable_active_migration(true);
-    Ok(())
-}
-
-/// Drain all pending outbound QUIC packets from `conn` onto `socket`.
-pub(crate) async fn flush_quic_sends(
-    socket: &UdpSocket,
-    conn: &mut quiche::Connection,
-    mut buf: Vec<u8>,
-) -> Vec<u8> {
-    while let Ok((len, send_info)) = conn.send(&mut buf) {
-        let (_, returned) = socket.send_to(buf.slice(..len), send_info.to).await;
-        buf = returned.into_inner();
-    }
-    buf
-}
+type ConnKey = [u8; CONN_ID_LEN];
+type CompletedResp = (ConnKey, u64, Response);
 
 // ---------------------------------------------------------------------------
 // Thread-safe shutdown signal + server handle
@@ -235,25 +211,14 @@ impl App {
 
     /// Bind the UDP socket immediately and spawn the HTTP/3 event loop onto the active `monoio` runtime.
     pub fn start(self) -> io::Result<ServerHandle> {
-        let (socket, local_addr, quic_cfg, h3_cfg) = self.prepare_transport()?;
-        let router = Rc::new(self.router);
-        let max_body_size = self.max_body_size;
+        let (socket, local_addr, ctx) = self.prepare_server()?;
         let shutdown = ShutdownHandle::default();
         let drained = ShutdownHandle::default();
         let shutdown_bg = shutdown.clone();
         let drained_bg = drained.clone();
 
         monoio::spawn(async move {
-            run_server_loop(
-                socket,
-                local_addr,
-                quic_cfg,
-                h3_cfg,
-                router,
-                max_body_size,
-                shutdown_bg,
-            )
-            .await;
+            run_server_loop(socket, local_addr, ctx, shutdown_bg).await;
             drained_bg.shutdown();
         });
 
@@ -266,29 +231,24 @@ impl App {
 
     /// Run the HTTP/3 server on the current `monoio` runtime until `shutdown` triggers and streams drain.
     pub async fn serve_until(self, shutdown: ShutdownHandle) -> io::Result<()> {
-        let (socket, local_addr, quic_cfg, h3_cfg) = self.prepare_transport()?;
+        let (socket, local_addr, ctx) = self.prepare_server()?;
         eprintln!("[thrash] HTTP/3 (QUIC) listening on https://{local_addr}");
-        run_server_loop(
-            socket,
-            local_addr,
-            quic_cfg,
-            h3_cfg,
-            Rc::new(self.router),
-            self.max_body_size,
-            shutdown,
-        )
-        .await;
+        run_server_loop(socket, local_addr, ctx, shutdown).await;
         Ok(())
     }
 
-    fn prepare_transport(
-        &self,
-    ) -> io::Result<(UdpSocket, SocketAddr, quiche::Config, quiche::h3::Config)> {
+    fn prepare_server(self) -> io::Result<(UdpSocket, SocketAddr, ServerCtx)> {
         let socket = UdpSocket::bind(&self.addr)?;
         let local_addr = socket.local_addr()?;
         let quic_cfg = build_server_quic_config(self.tls_paths.as_ref())?;
         let h3_cfg = quiche::h3::Config::new().map_err(io::Error::other)?;
-        Ok((socket, local_addr, quic_cfg, h3_cfg))
+        let ctx = ServerCtx {
+            quic_cfg,
+            h3_cfg,
+            router: Rc::new(self.router),
+            max_body_size: self.max_body_size,
+        };
+        Ok((socket, local_addr, ctx))
     }
 }
 
@@ -296,7 +256,12 @@ impl App {
 // QUIC + HTTP/3 single-threaded event loop on `monoio`
 // ---------------------------------------------------------------------------
 
-type CompletedResp = (Vec<u8>, u64, Response);
+struct ServerCtx {
+    quic_cfg: quiche::Config,
+    h3_cfg: quiche::h3::Config,
+    router: Rc<Router>,
+    max_body_size: usize,
+}
 
 struct PendingReq {
     headers: Vec<quiche::h3::Header>,
@@ -321,6 +286,18 @@ struct ClientConn {
 }
 
 impl ClientConn {
+    fn new(quic: quiche::Connection, peer_addr: SocketAddr) -> Self {
+        Self {
+            quic,
+            h3: None,
+            peer_addr,
+            pending_reqs: HashMap::new(),
+            out_streams: VecDeque::new(),
+            next_goaway_id: 0,
+            goaway_sent: false,
+        }
+    }
+
     fn enqueue_response(&mut self, stream_id: u64, resp: Response) {
         let (headers, body) = resp.into_h3_parts();
         self.out_streams.push_back(OutStream {
@@ -374,16 +351,25 @@ impl ClientConn {
     }
 }
 
+async fn flush_quic_sends(
+    socket: &UdpSocket,
+    conn: &mut quiche::Connection,
+    mut buf: Vec<u8>,
+) -> Vec<u8> {
+    while let Ok((len, send_info)) = conn.send(&mut buf) {
+        let (_, returned) = socket.send_to(buf.slice(..len), send_info.to).await;
+        buf = returned.into_inner();
+    }
+    buf
+}
+
 async fn run_server_loop(
     socket: UdpSocket,
     local_addr: SocketAddr,
-    mut quic_cfg: quiche::Config,
-    h3_cfg: quiche::h3::Config,
-    router: Rc<Router>,
-    max_body_size: usize,
+    mut ctx: ServerCtx,
     shutdown: ShutdownHandle,
 ) {
-    let mut conns: HashMap<Vec<u8>, ClientConn> = HashMap::new();
+    let mut conns: HashMap<ConnKey, ClientConn> = HashMap::new();
     let (resp_tx, mut resp_rx) = unbounded::channel::<CompletedResp>();
     let mut recv_buf = vec![0u8; UDP_RECV_BUF_SIZE];
     let mut send_buf = vec![0u8; MAX_DATAGRAM_SIZE];
@@ -479,12 +465,9 @@ async fn run_server_loop(
                 &mut recv_buf[..len],
                 send_buf,
                 &mut body_buf,
-                &mut quic_cfg,
-                &h3_cfg,
+                &mut ctx,
                 &mut conns,
-                &router,
                 &resp_tx,
-                max_body_size,
                 draining,
                 &mut in_flight,
             )
@@ -534,12 +517,9 @@ async fn process_inbound_datagram(
     pkt: &mut [u8],
     mut send_buf: Vec<u8>,
     body_buf: &mut [u8],
-    quic_cfg: &mut quiche::Config,
-    h3_cfg: &quiche::h3::Config,
-    conns: &mut HashMap<Vec<u8>, ClientConn>,
-    router: &Rc<Router>,
+    ctx: &mut ServerCtx,
+    conns: &mut HashMap<ConnKey, ClientConn>,
     resp_tx: &unbounded::Tx<CompletedResp>,
-    max_body_size: usize,
     draining: bool,
     in_flight: &mut usize,
 ) -> Vec<u8> {
@@ -547,10 +527,11 @@ async fn process_inbound_datagram(
         return send_buf;
     };
 
-    if !conns.contains_key(hdr.dcid.as_ref()) {
-        if hdr.ty != quiche::Type::Initial || draining {
-            return send_buf;
-        }
+    let key: ConnKey = if let Ok(dcid) = ConnKey::try_from(hdr.dcid.as_ref())
+        && conns.contains_key(&dcid)
+    {
+        dcid
+    } else if hdr.ty == quiche::Type::Initial && !draining && conns.len() < MAX_ACTIVE_CONNS {
         if !quiche::version_is_supported(hdr.version) {
             if let Ok(len) = quiche::negotiate_version(&hdr.scid, &hdr.dcid, &mut send_buf) {
                 let (_, returned) = socket.send_to(send_buf.slice(..len), peer_addr).await;
@@ -559,76 +540,28 @@ async fn process_inbound_datagram(
             return send_buf;
         }
 
-        let mut scid = vec![0u8; CONN_ID_LEN];
+        let mut scid = [0u8; CONN_ID_LEN];
         if boring::rand::rand_bytes(&mut scid).is_err() {
             return send_buf;
         }
-        let scid_ref = ConnectionId::from_ref(&scid);
-        let Ok(quic) = quiche::accept(&scid_ref, None, local_addr, peer_addr, quic_cfg) else {
-            return send_buf;
-        };
-        let conn = ClientConn {
-            quic,
-            h3: None,
-            peer_addr,
-            pending_reqs: HashMap::new(),
-            out_streams: VecDeque::new(),
-            next_goaway_id: 0,
-            goaway_sent: false,
-        };
-        conns.insert(scid.clone(), conn);
-        let Some(conn) = conns.get_mut(scid.as_slice()) else {
-            return send_buf;
-        };
-        handle_conn_packet(
-            conn,
-            &scid,
+        let Ok(quic) = quiche::accept(
+            &ConnectionId::from_ref(&scid),
+            None,
             local_addr,
             peer_addr,
-            pkt,
-            body_buf,
-            h3_cfg,
-            router,
-            resp_tx,
-            max_body_size,
-            in_flight,
-        );
+            &mut ctx.quic_cfg,
+        ) else {
+            return send_buf;
+        };
+        conns.insert(scid, ClientConn::new(quic, peer_addr));
+        scid
+    } else {
         return send_buf;
-    }
+    };
 
-    let dcid_slice = hdr.dcid.as_ref();
-    if let Some(conn) = conns.get_mut(dcid_slice) {
-        handle_conn_packet(
-            conn,
-            dcid_slice,
-            local_addr,
-            peer_addr,
-            pkt,
-            body_buf,
-            h3_cfg,
-            router,
-            resp_tx,
-            max_body_size,
-            in_flight,
-        );
-    }
-    send_buf
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_conn_packet(
-    conn: &mut ClientConn,
-    scid_key: &[u8],
-    local_addr: SocketAddr,
-    peer_addr: SocketAddr,
-    pkt: &mut [u8],
-    body_buf: &mut [u8],
-    h3_cfg: &quiche::h3::Config,
-    router: &Rc<Router>,
-    resp_tx: &unbounded::Tx<CompletedResp>,
-    max_body_size: usize,
-    in_flight: &mut usize,
-) {
+    let Some(conn) = conns.get_mut(&key) else {
+        return send_buf;
+    };
     conn.peer_addr = peer_addr;
 
     if conn
@@ -642,11 +575,11 @@ fn handle_conn_packet(
         )
         .is_err()
     {
-        return;
+        return send_buf;
     }
 
     if (conn.quic.is_in_early_data() || conn.quic.is_established()) && conn.h3.is_none() {
-        conn.h3 = quiche::h3::Connection::with_transport(&mut conn.quic, h3_cfg).ok();
+        conn.h3 = quiche::h3::Connection::with_transport(&mut conn.quic, &ctx.h3_cfg).ok();
     }
 
     conn.flush_out_streams();
@@ -667,7 +600,7 @@ fn handle_conn_packet(
                         .find(|h| h.name().eq_ignore_ascii_case(b"content-length"))
                         .and_then(|h| std::str::from_utf8(h.value()).ok())
                         .and_then(|s| s.parse::<usize>().ok())
-                        .is_some_and(|cl| cl > max_body_size);
+                        .is_some_and(|cl| cl > ctx.max_body_size);
 
                     if declared_overflow {
                         overflow_streams.push(stream_id);
@@ -684,12 +617,12 @@ fn handle_conn_packet(
                 Ok((stream_id, Event::Data)) => {
                     while let Ok(read) = h3.recv_body(&mut conn.quic, stream_id, body_buf) {
                         if let Some(req) = conn.pending_reqs.get_mut(&stream_id) {
-                            if req.body.len() + read > max_body_size {
+                            if req.body.len() + read > ctx.max_body_size {
                                 conn.pending_reqs.remove(&stream_id);
                                 overflow_streams.push(stream_id);
-                            } else {
-                                req.body.extend_from_slice(&body_buf[..read]);
+                                break;
                             }
+                            req.body.extend_from_slice(&body_buf[..read]);
                         }
                     }
                 }
@@ -719,15 +652,16 @@ fn handle_conn_packet(
 
     for (stream_id, pending) in ready_streams {
         let req = Request::from_h3(&pending.headers, pending.body, Some(conn.peer_addr));
-        let router = router.clone();
+        let router = ctx.router.clone();
         let resp_tx = resp_tx.clone();
-        let scid_owned = scid_key.to_vec();
         *in_flight += 1;
         monoio::spawn(async move {
             let resp = router.dispatch(req).await;
-            let _ = resp_tx.send((scid_owned, stream_id, resp));
+            let _ = resp_tx.send((key, stream_id, resp));
         });
     }
+
+    send_buf
 }
 
 // ---------------------------------------------------------------------------
@@ -751,61 +685,61 @@ fn build_server_quic_config(tls_paths: Option<&(PathBuf, PathBuf)>) -> io::Resul
             c
         }
         None => {
-            let ssl_ctx = build_ephemeral_ssl_ctx()?;
+            let ssl_ctx = build_ephemeral_ssl_ctx().map_err(io::Error::other)?;
             quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl_ctx)
                 .map_err(io::Error::other)?
         }
     };
 
-    apply_h3_transport_params(&mut cfg).map_err(io::Error::other)?;
+    cfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+        .map_err(io::Error::other)?;
+    cfg.set_max_idle_timeout(30_000);
+    cfg.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
+    cfg.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
+    cfg.set_initial_max_data(16 * 1024 * 1024);
+    cfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
+    cfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
+    cfg.set_initial_max_stream_data_uni(2 * 1024 * 1024);
+    cfg.set_initial_max_streams_bidi(128);
+    cfg.set_initial_max_streams_uni(128);
+    cfg.set_disable_active_migration(true);
     Ok(cfg)
 }
 
-fn build_ephemeral_ssl_ctx() -> io::Result<SslContextBuilder> {
-    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).map_err(io::Error::other)?;
-    let ec_key = EcKey::generate(&group).map_err(io::Error::other)?;
-    let pkey = PKey::from_ec_key(ec_key).map_err(io::Error::other)?;
+fn build_ephemeral_ssl_ctx() -> Result<SslContextBuilder, ErrorStack> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let pkey = PKey::from_ec_key(EcKey::generate(&group)?)?;
 
-    let mut name = X509NameBuilder::new().map_err(io::Error::other)?;
-    name.append_entry_by_nid(Nid::COMMONNAME, "localhost")
-        .map_err(io::Error::other)?;
+    let mut name = X509NameBuilder::new()?;
+    name.append_entry_by_nid(Nid::COMMONNAME, "localhost")?;
     let name = name.build();
 
-    let mut builder = X509Builder::new().map_err(io::Error::other)?;
-    builder.set_version(2).map_err(io::Error::other)?;
-    let mut serial = BigNum::new().map_err(io::Error::other)?;
-    serial
-        .rand(64, MsbOption::MAYBE_ZERO, false)
-        .map_err(io::Error::other)?;
-    let serial = serial.to_asn1_integer().map_err(io::Error::other)?;
-    builder.set_serial_number(&serial).map_err(io::Error::other)?;
-    builder.set_subject_name(&name).map_err(io::Error::other)?;
-    builder.set_issuer_name(&name).map_err(io::Error::other)?;
-    builder.set_pubkey(&pkey).map_err(io::Error::other)?;
-
-    let not_before = Asn1Time::days_from_now(0).map_err(io::Error::other)?;
-    let not_after = Asn1Time::days_from_now(365).map_err(io::Error::other)?;
-    builder.set_not_before(&not_before).map_err(io::Error::other)?;
-    builder.set_not_after(&not_after).map_err(io::Error::other)?;
-
-    let bc = BasicConstraints::new().build().map_err(io::Error::other)?;
-    builder.append_extension(&bc).map_err(io::Error::other)?;
-
+    let mut builder = X509Builder::new()?;
+    builder.set_version(2)?;
+    let mut serial = BigNum::new()?;
+    serial.rand(64, MsbOption::MAYBE_ZERO, false)?;
+    let serial = serial.to_asn1_integer()?;
+    builder.set_serial_number(&serial)?;
+    builder.set_subject_name(&name)?;
+    builder.set_issuer_name(&name)?;
+    builder.set_pubkey(&pkey)?;
+    let not_before = Asn1Time::days_from_now(0)?;
+    let not_after = Asn1Time::days_from_now(365)?;
+    builder.set_not_before(&not_before)?;
+    builder.set_not_after(&not_after)?;
+    let bc = BasicConstraints::new().build()?;
+    builder.append_extension(&bc)?;
     let san = SubjectAlternativeName::new()
         .dns("localhost")
         .ip("127.0.0.1")
         .ip("::1")
-        .build(&builder.x509v3_context(None, None))
-        .map_err(io::Error::other)?;
-    builder.append_extension(&san).map_err(io::Error::other)?;
-    builder
-        .sign(&pkey, MessageDigest::sha256())
-        .map_err(io::Error::other)?;
-    let cert = builder.build();
+        .build(&builder.x509v3_context(None, None))?;
+    builder.append_extension(&san)?;
+    builder.sign(&pkey, MessageDigest::sha256())?;
 
-    let mut ctx = SslContextBuilder::new(SslMethod::tls()).map_err(io::Error::other)?;
-    ctx.set_certificate(&cert).map_err(io::Error::other)?;
-    ctx.set_private_key(&pkey).map_err(io::Error::other)?;
-    ctx.check_private_key().map_err(io::Error::other)?;
+    let mut ctx = SslContextBuilder::new(SslMethod::tls())?;
+    ctx.set_certificate(&builder.build())?;
+    ctx.set_private_key(&pkey)?;
+    ctx.check_private_key()?;
     Ok(ctx)
 }

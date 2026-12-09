@@ -147,20 +147,11 @@ impl Request {
         // RFC 9114 §4.2.1: coalesce split HTTP/3 `cookie` header lines with `"; "`.
         coalesce_cookie_headers(&mut headers);
 
-        let (path, raw_query, query_params) = split_path_and_query(raw_target);
-        Self {
-            method,
-            path,
-            raw_query,
-            headers,
-            body,
-            peer_addr,
-            params: Vec::new(),
-            query_params,
-            form_cache: OnceCell::new(),
-            extensions: HashMap::new(),
-            app_state: Rc::new(HashMap::new()),
-        }
+        let mut req = Self::new(method, raw_target);
+        req.headers = headers;
+        req.body = body;
+        req.peer_addr = peer_addr;
+        req
     }
 
     pub fn with_header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
@@ -313,7 +304,7 @@ impl Request {
     }
 }
 
-pub(crate) fn coalesce_cookie_headers(headers: &mut HeaderMap) {
+fn coalesce_cookie_headers(headers: &mut HeaderMap) {
     if headers.get_all(COOKIE).iter().count() <= 1 {
         return;
     }

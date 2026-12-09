@@ -1,6 +1,9 @@
 use std::cell::RefCell;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boring::asn1::Asn1Time;
 use boring::bn::{BigNum, MsbOption};
@@ -9,8 +12,15 @@ use boring::hash::MessageDigest;
 use boring::nid::Nid;
 use boring::pkey::PKey;
 use boring::x509::{X509Builder, X509NameBuilder};
+use http::HeaderMap;
+use http::header::{HeaderName, HeaderValue};
+use monoio::buf::IoBuf;
+use monoio::io::Canceller;
+use monoio::net::udp::UdpSocket;
+use quiche::ConnectionId;
+use quiche::h3::{Event, NameValue};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use thrash::H3Client;
 use thrash::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +157,11 @@ async fn macro_dispatch_closures_vial_helpers_and_middleware_order() {
             Response::ok(req.param("filepath").unwrap_or("").to_owned())
         }
 
+        // Inline `{brace}` parameter syntax
+        GET "/user_{handle}" async |req| {
+            Response::ok(format!("@{}", req.param("handle").unwrap_or("")))
+        }
+
         GET "/ext" => external_handler;
     }
     .state(99u64)
@@ -241,17 +256,28 @@ async fn macro_dispatch_closures_vial_helpers_and_middleware_order() {
         .await;
     assert_eq!(res.body, b"hi 100%2Fok");
 
-    // `+` stays literal in path while `%20` decodes
+    // `+` stays literal in path while `%20` decodes, and optional trailing slash matches
     let res = app
         .handle(Request::new(Method::Get, "/sync/ada%20c++"))
         .await;
     assert_eq!(res.body, b"hi ada c++");
+    let res = app.handle(Request::new(Method::Get, "/sync/ada/")).await;
+    assert_eq!(res.body, b"hi ada");
 
-    // Wildcard route `*filepath`
+    // Inline `{brace}` parameter + wildcard route `*filepath` (including preserved trailing slash)
+    let res = app
+        .handle(Request::new(Method::Get, "/user_rustacean"))
+        .await;
+    assert_eq!(res.body, b"@rustacean");
+
     let res = app
         .handle(Request::new(Method::Get, "/files/docs/v1/guide.md"))
         .await;
     assert_eq!(res.body, b"docs/v1/guide.md");
+    let res = app
+        .handle(Request::new(Method::Get, "/files/docs/v1/"))
+        .await;
+    assert_eq!(res.body, b"docs/v1/");
 
     // Onion middleware ordering
     let res = app.handle(Request::new(Method::Get, "/order")).await;
@@ -524,6 +550,14 @@ async fn end_to_end_http3_over_quic_closures_assets_and_graceful_shutdown() {
     assert_eq!(mounted_res.header("content-type"), Some("image/svg+xml"));
     assert_eq!(mounted_res.text(), "<svg/>");
 
+    // Percent-encoded asset prefix (`/%73tatic/logo.svg` -> `/static/logo.svg`)
+    let encoded_prefix_res = session
+        .request("GET", "/%73tatic/logo.svg", &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(encoded_prefix_res.status, 200);
+    assert_eq!(encoded_prefix_res.text(), "<svg/>");
+
     let prefix_boundary = session
         .request("GET", "/static-other/logo.svg", &[], &[])
         .await
@@ -675,4 +709,357 @@ fn rejects_empty_route_param() {
     let _app = endpoints! {
         GET "/users/:/profile" || { Response::ok("bad") }
     };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal test-only HTTP/3 over QUIC client helper
+// ---------------------------------------------------------------------------
+
+const MAX_DATAGRAM_SIZE: usize = 1350;
+const CONN_ID_LEN: usize = quiche::MAX_CONN_ID_LEN;
+const CLIENT_RECV_BUF_SIZE: usize = 65_535;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct TestResponse {
+    status: u16,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl TestResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+
+    fn headers_all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect()
+    }
+
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap_or("")
+    }
+
+    fn json<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_slice(&self.body)
+    }
+}
+
+struct H3Session {
+    server_addr: SocketAddr,
+    local_addr: SocketAddr,
+    socket: UdpSocket,
+    quic: quiche::Connection,
+    h3: quiche::h3::Connection,
+    recv_buf: Vec<u8>,
+    send_buf: Vec<u8>,
+}
+
+impl H3Session {
+    async fn connect(server_addr: SocketAddr) -> Result<Self, String> {
+        let bind_ip = match server_addr {
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(v6) if v6.ip().is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        };
+        let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).map_err(|e| e.to_string())?;
+        let local_addr = socket.local_addr().map_err(|e| e.to_string())?;
+
+        let mut cfg = quiche::Config::new(quiche::PROTOCOL_VERSION).map_err(|e| e.to_string())?;
+        cfg.verify_peer(false);
+        cfg.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .map_err(|e| e.to_string())?;
+        cfg.set_max_idle_timeout(30_000);
+        cfg.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
+        cfg.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
+        cfg.set_initial_max_data(16 * 1024 * 1024);
+        cfg.set_initial_max_stream_data_bidi_local(4 * 1024 * 1024);
+        cfg.set_initial_max_stream_data_bidi_remote(4 * 1024 * 1024);
+        cfg.set_initial_max_stream_data_uni(2 * 1024 * 1024);
+        cfg.set_initial_max_streams_bidi(128);
+        cfg.set_initial_max_streams_uni(128);
+        cfg.set_disable_active_migration(true);
+
+        let mut scid = [0u8; CONN_ID_LEN];
+        boring::rand::rand_bytes(&mut scid).map_err(|e| e.to_string())?;
+        let mut quic = quiche::connect(
+            Some("localhost"),
+            &ConnectionId::from_ref(&scid),
+            local_addr,
+            server_addr,
+            &mut cfg,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut recv_buf = vec![0u8; CLIENT_RECV_BUF_SIZE];
+        let mut send_buf = vec![0u8; MAX_DATAGRAM_SIZE];
+        let deadline = Instant::now() + IO_TIMEOUT;
+
+        loop {
+            send_buf = flush_sends(&socket, &mut quic, send_buf).await;
+            if quic.is_established() {
+                break;
+            }
+            if quic.is_closed() {
+                return Err(String::from("connection closed during handshake"));
+            }
+            recv_buf = recv_packet(&socket, local_addr, &mut quic, recv_buf, deadline).await?;
+        }
+
+        let h3_cfg = quiche::h3::Config::new().map_err(|e| e.to_string())?;
+        let h3 =
+            quiche::h3::Connection::with_transport(&mut quic, &h3_cfg).map_err(|e| e.to_string())?;
+        send_buf = flush_sends(&socket, &mut quic, send_buf).await;
+
+        Ok(Self {
+            server_addr,
+            local_addr,
+            socket,
+            quic,
+            h3,
+            recv_buf,
+            send_buf,
+        })
+    }
+
+    async fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<TestResponse, String> {
+        let authority = self.server_addr.to_string();
+        let mut h3_headers = vec![
+            quiche::h3::Header::new(b":method", method.as_bytes()),
+            quiche::h3::Header::new(b":scheme", b"https"),
+            quiche::h3::Header::new(b":authority", authority.as_bytes()),
+            quiche::h3::Header::new(b":path", path.as_bytes()),
+        ];
+
+        if !body.is_empty()
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        {
+            h3_headers.push(quiche::h3::Header::new(
+                b"content-length",
+                body.len().to_string().as_bytes(),
+            ));
+        }
+        for &(k, v) in headers {
+            let lower = k.to_ascii_lowercase();
+            h3_headers.push(quiche::h3::Header::new(lower.as_bytes(), v.as_bytes()));
+        }
+
+        if self.recv_buf.len() < CLIENT_RECV_BUF_SIZE {
+            self.recv_buf.resize(CLIENT_RECV_BUF_SIZE, 0);
+        }
+        if self.send_buf.len() < MAX_DATAGRAM_SIZE {
+            self.send_buf.resize(MAX_DATAGRAM_SIZE, 0);
+        }
+
+        let stream_id = self
+            .h3
+            .send_request(&mut self.quic, &h3_headers, body.is_empty())
+            .map_err(|e| e.to_string())?;
+        let mut body_offset = 0usize;
+        let mut body_done = body.is_empty();
+        let mut status = 0u16;
+        let mut resp_headers = HeaderMap::new();
+        let mut resp_body = Vec::new();
+        let mut chunk_buf = vec![0u8; 16 * 1024];
+        let deadline = Instant::now() + IO_TIMEOUT;
+
+        loop {
+            while !body_done {
+                match self
+                    .h3
+                    .send_body(&mut self.quic, stream_id, &body[body_offset..], true)
+                {
+                    Ok(written) => {
+                        body_offset += written;
+                        if body_offset >= body.len() {
+                            body_done = true;
+                        }
+                    }
+                    Err(quiche::h3::Error::Done | quiche::h3::Error::StreamBlocked) => break,
+                    Err(quiche::h3::Error::TransportError(quiche::Error::StreamStopped(_))) => {
+                        body_done = true;
+                        break;
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+
+            self.send_buf =
+                flush_sends(&self.socket, &mut self.quic, std::mem::take(&mut self.send_buf)).await;
+
+            loop {
+                match self.h3.poll(&mut self.quic) {
+                    Ok((sid, Event::Headers { list, .. })) if sid == stream_id => {
+                        for h in list {
+                            if h.name() == b":status" {
+                                status = std::str::from_utf8(h.value())
+                                    .ok()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                            } else if let (Ok(k), Ok(v)) = (
+                                HeaderName::from_bytes(h.name()),
+                                HeaderValue::from_bytes(h.value()),
+                            ) {
+                                resp_headers.append(k, v);
+                            }
+                        }
+                    }
+                    Ok((sid, Event::Data)) if sid == stream_id => {
+                        while let Ok(read) =
+                            self.h3.recv_body(&mut self.quic, stream_id, &mut chunk_buf)
+                        {
+                            resp_body.extend_from_slice(&chunk_buf[..read]);
+                        }
+                    }
+                    Ok((sid, Event::Finished)) if sid == stream_id => {
+                        self.send_buf = flush_sends(
+                            &self.socket,
+                            &mut self.quic,
+                            std::mem::take(&mut self.send_buf),
+                        )
+                        .await;
+                        return Ok(TestResponse {
+                            status,
+                            headers: resp_headers,
+                            body: resp_body,
+                        });
+                    }
+                    Ok((sid, Event::Reset(code))) if sid == stream_id => {
+                        return Err(format!("stream reset: {code}"));
+                    }
+                    Ok(_) => {}
+                    Err(quiche::h3::Error::Done) => break,
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+
+            if self.quic.is_closed() {
+                return Err(String::from("connection closed"));
+            }
+
+            self.recv_buf = recv_packet(
+                &self.socket,
+                self.local_addr,
+                &mut self.quic,
+                std::mem::take(&mut self.recv_buf),
+                deadline,
+            )
+            .await?;
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.quic.close(true, 0x00, b"done");
+        let _ = flush_sends(&self.socket, &mut self.quic, self.send_buf).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct H3Client {
+    server_addr: SocketAddr,
+}
+
+impl H3Client {
+    fn new(server_addr: SocketAddr) -> Self {
+        Self { server_addr }
+    }
+
+    async fn connect(&self) -> Result<H3Session, String> {
+        H3Session::connect(self.server_addr).await
+    }
+
+    async fn get(&self, path: &str) -> Result<TestResponse, String> {
+        let mut s = self.connect().await?;
+        let res = s.request("GET", path, &[], &[]).await;
+        s.close().await;
+        res
+    }
+
+    async fn post_form(&self, path: &str, fields: &[(&str, &str)]) -> Result<TestResponse, String> {
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        for &(k, v) in fields {
+            ser.append_pair(k, v);
+        }
+        let encoded = ser.finish();
+        let mut s = self.connect().await?;
+        let res = s
+            .request(
+                "POST",
+                path,
+                &[("content-type", "application/x-www-form-urlencoded")],
+                encoded.as_bytes(),
+            )
+            .await;
+        s.close().await;
+        res
+    }
+}
+
+async fn flush_sends(socket: &UdpSocket, conn: &mut quiche::Connection, mut buf: Vec<u8>) -> Vec<u8> {
+    while let Ok((len, send_info)) = conn.send(&mut buf) {
+        let (_, returned) = socket.send_to(buf.slice(..len), send_info.to).await;
+        buf = returned.into_inner();
+    }
+    buf
+}
+
+async fn recv_packet(
+    socket: &UdpSocket,
+    local_addr: SocketAddr,
+    quic: &mut quiche::Connection,
+    buf: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(String::from("timed out"));
+    };
+    let wait = quic.timeout().map_or(remaining, |t| t.min(remaining));
+    if wait.is_zero() {
+        if Instant::now() >= deadline {
+            return Err(String::from("timed out"));
+        }
+        quic.on_timeout();
+        return Ok(buf);
+    }
+
+    let canceller = Canceller::new();
+    let mut recv = pin!(socket.cancelable_recv_from(buf, canceller.handle()));
+    let mut timer = pin!(monoio::time::sleep(wait));
+
+    monoio::select! {
+        (res, returned) = &mut recv => {
+            let mut returned = returned;
+            let (len, from): (usize, SocketAddr) = res.map_err(|e: io::Error| e.to_string())?;
+            let _ = quic.recv(&mut returned[..len], quiche::RecvInfo { to: local_addr, from });
+            Ok(returned)
+        }
+        () = &mut timer => {
+            let _ = canceller.cancel();
+            let (res, mut returned) = recv.await;
+            match res {
+                Ok((len, from)) => {
+                    let _ = quic.recv(&mut returned[..len], quiche::RecvInfo { to: local_addr, from });
+                    Ok(returned)
+                }
+                Err(_) if Instant::now() < deadline => {
+                    quic.on_timeout();
+                    Ok(returned)
+                }
+                Err(_) => Err(String::from("timed out")),
+            }
+        }
+    }
 }

@@ -1,32 +1,3 @@
-/// Define routes, middleware, and handlers (`async |req|`, `|req|`, `async fn`, or `fn`)
-/// in a single declarative TT-munching block, returning a runnable [`crate::App`].
-///
-/// ```no_run
-/// use thrash::prelude::*;
-///
-/// async fn log_req(req: Request, next: Next) -> Response {
-///     println!("{} {}", req.method, req.path);
-///     next.run(req).await
-/// }
-///
-/// fn main() {
-///     endpoints! {
-///         GET "/" async fn index(_req: Request) -> Response {
-///             Response::ok("Hello from monoio + quiche!")
-///         }
-///
-///         GET "/users/:id" middleware [log_req] async fn get_user(req: Request) -> Response {
-///             let id = req.param("id").unwrap_or("unknown");
-///             Response::ok(format!("User {id}"))
-///         }
-///
-///         POST "/users" async fn create_user(req: Request) -> Response {
-///             Response::ok(req.body)
-///         }
-///     }
-///     .serve();
-/// }
-/// ```
 #[macro_export]
 macro_rules! endpoints {
     (@method GET) => { $crate::Method::Get };
